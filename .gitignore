@@ -1,0 +1,33 @@
+# Environment variables & secrets (NEVER commit)
+.env
+.env.local
+.streamlit/secrets.toml
+
+# Local vector database storage
+chroma_db/
+*.sqlite3
+*.db
+
+# Python virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Python cache & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Temporary uploads / logs
+tmp/
+*.log

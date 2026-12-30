@@ -1,0 +1,1074 @@
+"""
+GenAI Study Assistant — Premium AI SaaS Web Application
+Codomax Internship Module 06: GenAI Capstone Project
+
+Run locally:
+    streamlit run project/app.py
+"""
+
+from pathlib import Path
+import sys
+from typing import Dict
+
+import streamlit as st
+
+# Ensure `project/` is on sys.path whether run from repo root or inside `project/`
+PROJECT_DIR = Path(__file__).resolve().parent
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
+
+from config import SUPPORTED_MODELS, get_config
+from styles import NAVY_ROYAL_CSS
+from utils.llm_service import GeminiService, GenerationResult
+from utils.memory_manager import SessionMemory
+from utils.prompt_templates import ROLES, TASK_TEMPLATES, build_prompt
+from utils.rag_service import (
+    CHROMADB_AVAILABLE,
+    PYPDF_AVAILABLE,
+    RAGVectorStore,
+    SAMPLE_STUDY_PAGES,
+    answer_from_document,
+    chunk_pages,
+    extract_pdf_pages,
+)
+from utils.study_tools import (
+    LOCAL_GLOSSARY,
+    explain_topic,
+    generate_quiz,
+    generate_study_notes,
+    safe_calculate,
+    summarize_text,
+)
+
+# ---------------------------------------------------------------------------
+# Navigation Constants & Brand SVG
+# ---------------------------------------------------------------------------
+NAV_ITEMS = [
+    "🏠  Overview",
+    "💬  AI Chatbot",
+    "📄  PDF Document Q&A",
+    "✨  Prompt Engineering",
+    "🧰  AI Study Tools",
+    "🧠  Agent Memory",
+]
+
+NAV_MAP: Dict[str, str] = {
+    "overview": "🏠  Overview",
+    "chatbot": "💬  AI Chatbot",
+    "rag": "📄  PDF Document Q&A",
+    "prompt": "✨  Prompt Engineering",
+    "tools": "🧰  AI Study Tools",
+    "memory": "🧠  Agent Memory",
+}
+
+BRAND_LOGO_SVG = """
+<svg width="22" height="22" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M12 3L2 8.2L12 13.4L22 8.2L12 3Z" stroke="#FFFFFF" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M6 10.5V16.2C6 17.8 8.7 19.5 12 19.5C15.3 19.5 18 17.8 18 16.2V10.5" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="20.5" cy="14" r="1.5" fill="#DCE8FF"/>
+</svg>
+"""
+
+# ---------------------------------------------------------------------------
+# Page Setup & Styling
+# ---------------------------------------------------------------------------
+st.set_page_config(
+    page_title="GenAI Study Assistant | AI Study Workspace",
+    page_icon="🎓",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+st.markdown(NAVY_ROYAL_CSS, unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------------------
+# Session State & Navigation Helpers
+# ---------------------------------------------------------------------------
+def init_session_state() -> None:
+    cfg = get_config()
+    if "memory" not in st.session_state:
+        st.session_state.memory = SessionMemory(
+            max_context_messages=cfg.max_memory_messages
+        )
+    if "rag_store" not in st.session_state:
+        st.session_state.rag_store = RAGVectorStore(
+            persist_dir=cfg.chroma_persist_dir
+        )
+    if "indexed_files" not in st.session_state:
+        st.session_state.indexed_files = []
+    if "file_chunk_counts" not in st.session_state:
+        st.session_state.file_chunk_counts = {}
+    if "runtime_api_key" not in st.session_state:
+        st.session_state.runtime_api_key = ""
+    if "selected_model" not in st.session_state:
+        st.session_state.selected_model = cfg.gemini_model
+    if "last_interaction_id" not in st.session_state:
+        st.session_state.last_interaction_id = None
+    if "demo_mode" not in st.session_state:
+        st.session_state.demo_mode = not cfg.has_api_key
+    if "last_has_api_key" not in st.session_state:
+        st.session_state.last_has_api_key = cfg.has_api_key
+    if "active_nav" not in st.session_state:
+        st.session_state.active_nav = NAV_ITEMS[0]
+    if "pending_chat_prompt" not in st.session_state:
+        st.session_state.pending_chat_prompt = None
+
+
+def navigate_to(page_key: str) -> None:
+    target = NAV_MAP.get(page_key)
+    if target:
+        st.session_state.active_nav = target
+        st.rerun()
+
+
+def render_page_header(title: str, subtitle: str) -> None:
+    st.markdown(
+        f"""
+        <div class="page-header">
+            <h1>{title}</h1>
+            <p>{subtitle}</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_generation_output(result: GenerationResult, wrap_panel: bool = True) -> None:
+    """Renders model output, distinguishing live responses, DEMO OUTPUT, and API errors."""
+    if result.is_error:
+        st.error(result.text)
+        st.caption(f"Source: `{result.model}` • {result.notice or 'API Error'}")
+        return
+    if result.is_mock:
+        st.markdown('<span class="demo-chip">DEMO OUTPUT</span>', unsafe_allow_html=True)
+        st.warning(
+            f"Simulated response (not generated by Gemini API). {result.notice or ''}"
+        )
+    if wrap_panel:
+        st.markdown('<div class="answer-panel">', unsafe_allow_html=True)
+    st.markdown(result.text)
+    if wrap_panel:
+        st.markdown("</div>", unsafe_allow_html=True)
+    st.caption(f"Source: `{result.model}`")
+
+
+def _process_chat_turn(user_prompt: str, llm: GeminiService) -> None:
+    memory: SessionMemory = st.session_state.memory
+    memory.add_message("user", user_prompt)
+    system_instruction = memory.build_context_instruction()
+    result = llm.generate(
+        prompt=user_prompt,
+        system_instruction=system_instruction,
+        previous_interaction_id=(
+            st.session_state.last_interaction_id if llm.is_live_ready else None
+        ),
+    )
+    if result.interaction_id:
+        st.session_state.last_interaction_id = result.interaction_id
+    memory.add_message(
+        "assistant",
+        result.text,
+        is_mock=result.is_mock,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Overview Dashboard
+# ---------------------------------------------------------------------------
+def page_overview(llm: GeminiService) -> None:
+    badge_text = (
+        "Live Gemini Workspace"
+        if llm.is_live_ready
+        else "DEMO MODE • Offline Preview"
+    )
+    st.markdown(
+        f"""
+        <div class="hero-card">
+            <div class="hero-badge">{badge_text} &nbsp;•&nbsp; Codomax Module 06</div>
+            <h1>Your Personal AI Study Workspace</h1>
+            <p>
+                A unified Generative AI platform built to help you chat with an intelligent tutor,
+                query uploaded PDFs with Retrieval-Augmented Generation, craft structured prompts,
+                generate study materials, and retain context across sessions.
+            </p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # Quick Action Row
+    qa1, qa2, qa3, qa4 = st.columns(4)
+    with qa1:
+        if st.button("💬  Start AI Chat", type="primary", use_container_width=True):
+            navigate_to("chatbot")
+    with qa2:
+        if st.button("📄  Upload Study PDF", use_container_width=True):
+            navigate_to("rag")
+    with qa3:
+        if st.button("🧰  Open Study Tools", use_container_width=True):
+            navigate_to("tools")
+    with qa4:
+        if st.button("🧠  Manage Memory", use_container_width=True):
+            navigate_to("memory")
+
+    st.write("")
+
+    # KPI Statistics Row (Real Session Data Only)
+    chat_count = len(st.session_state.memory.messages)
+    doc_count = len(st.session_state.indexed_files)
+    chunk_count = len(st.session_state.rag_store.chunks)
+    study_tools_count = 4  # Summarizer, Notes, Quiz, Explainer
+
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        st.markdown(
+            f"""
+            <div class="kpi-card">
+                <div class="kpi-label">Chat Messages</div>
+                <div class="kpi-value">{chat_count}</div>
+                <div class="kpi-sub">Current session history</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with k2:
+        st.markdown(
+            f"""
+            <div class="kpi-card">
+                <div class="kpi-label">Indexed Documents</div>
+                <div class="kpi-value">{doc_count}</div>
+                <div class="kpi-sub">{chunk_count} vector chunks stored</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with k3:
+        st.markdown(
+            f"""
+            <div class="kpi-card">
+                <div class="kpi-label">AI Study Tools</div>
+                <div class="kpi-value">{study_tools_count}</div>
+                <div class="kpi-sub">Summary, Notes, Quiz, Explain</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with k4:
+        mode_short = "Live" if llm.is_live_ready else "Demo"
+        mode_sub = llm.model if llm.is_live_ready else "API key not active"
+        st.markdown(
+            f"""
+            <div class="kpi-card">
+                <div class="kpi-label">Workspace Mode</div>
+                <div class="kpi-value">{mode_short}</div>
+                <div class="kpi-sub">{mode_sub}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    st.markdown("<div style='height: 1.15rem;'></div>", unsafe_allow_html=True)
+    st.subheader("Platform Modules")
+
+    r1c1, r1c2, r1c3 = st.columns(3)
+    with r1c1:
+        st.markdown(
+            """
+            <div class="saas-card">
+                <div class="card-icon">💬</div>
+                <h3>AI Chatbot</h3>
+                <p>Interactive multi-turn tutoring powered by Gemini API with context awareness, suggested prompts, and clear chat controls.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        if st.button("Open AI Chatbot →", key="open_chat", use_container_width=True):
+            navigate_to("chatbot")
+
+    with r1c2:
+        st.markdown(
+            """
+            <div class="saas-card">
+                <div class="card-icon">📄</div>
+                <h3>PDF Document Q&amp;A (RAG)</h3>
+                <p>Upload study PDFs, extract and chunk text, embed into ChromaDB, and get page-cited answers grounded in your documents.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        if st.button("Open PDF Q&A →", key="open_rag", use_container_width=True):
+            navigate_to("rag")
+
+    with r1c3:
+        st.markdown(
+            """
+            <div class="saas-card">
+                <div class="card-icon">✨</div>
+                <h3>Prompt Engineering</h3>
+                <p>Compose role-based tutoring prompts, structured explanations, concise summaries, and few-shot flashcards with live preview.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        if st.button("Open Prompt Studio →", key="open_prompt", use_container_width=True):
+            navigate_to("prompt")
+
+    st.markdown("<div style='height: 0.45rem;'></div>", unsafe_allow_html=True)
+
+    r2c1, r2c2 = st.columns(2)
+    with r2c1:
+        st.markdown(
+            """
+            <div class="saas-card">
+                <div class="card-icon">🧰</div>
+                <h3>AI Study Tools</h3>
+                <p>Dedicated workspace for Text Summarization, Study Notes Generation, Quiz Generation, Topic Explanations, plus quick local utilities.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        if st.button("Open Study Tools →", key="open_tools", use_container_width=True):
+            navigate_to("tools")
+
+    with r2c2:
+        st.markdown(
+            """
+            <div class="saas-card">
+                <div class="card-icon">🧠</div>
+                <h3>Agent Memory</h3>
+                <p>Transparent short-term conversation buffer and editable long-term student profile storing only real session information.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        if st.button("Open Agent Memory →", key="open_memory", use_container_width=True):
+            navigate_to("memory")
+
+    if not llm.is_live_ready:
+        st.markdown("<div style='height: 0.4rem;'></div>", unsafe_allow_html=True)
+        st.info(
+            "Currently running in **DEMO MODE** so every page can be tested without an API key. "
+            "All simulated responses are clearly tagged **DEMO OUTPUT**."
+        )
+
+
+# ---------------------------------------------------------------------------
+# 2. AI Chatbot
+# ---------------------------------------------------------------------------
+def page_chatbot(llm: GeminiService) -> None:
+    memory: SessionMemory = st.session_state.memory
+
+    header_col, btn_col1, btn_col2 = st.columns([4, 1.15, 1.15])
+    with header_col:
+        render_page_header(
+            "AI Study Chatbot",
+            "Conversational tutoring backed by Google Gemini and session memory.",
+        )
+    with btn_col1:
+        st.write("")
+        if st.button("➕  New Chat", use_container_width=True):
+            memory.clear_chat()
+            st.session_state.last_interaction_id = None
+            st.rerun()
+    with btn_col2:
+        st.write("")
+        if st.button("🗑  Clear History", use_container_width=True):
+            memory.clear_chat()
+            st.session_state.last_interaction_id = None
+            st.rerun()
+
+    # Context status strip
+    status_pill = (
+        '<span class="status-live">● Live Gemini</span>'
+        if llm.is_live_ready
+        else '<span class="status-demo">● DEMO MODE — Mock DEMO OUTPUT</span>'
+    )
+    mem_parts = []
+    if memory.profile.get("student_name"):
+        mem_parts.append(f"Student: <b>{memory.profile['student_name']}</b>")
+    if memory.profile.get("goal_topic"):
+        mem_parts.append(f"Goal: <b>{memory.profile['goal_topic']}</b>")
+    mem_summary = " &nbsp;|&nbsp; ".join(mem_parts) if mem_parts else "No profile saved yet"
+    st.markdown(
+        f"{status_pill} &nbsp;&nbsp; <span style='font-size:0.84rem;color:#4A5F7E;'>{mem_summary}</span>",
+        unsafe_allow_html=True,
+    )
+    st.write("")
+
+    # Suggested questions welcome state
+    if not memory.messages:
+        st.markdown(
+            """
+            <div class="empty-state">
+                <div style="font-size:1.8rem;">💬</div>
+                <h4>Welcome to your AI Study Tutor</h4>
+                <p>Ask any question about your coursework, or click a suggested prompt below to begin.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        sq1, sq2, sq3 = st.columns(3)
+        suggestions = [
+            "Explain Retrieval-Augmented Generation (RAG) simply.",
+            "Hi, my name is Alex and I am preparing for my AI exam.",
+            "Give me 3 flashcards on prompt engineering.",
+        ]
+        for col, text in zip((sq1, sq2, sq3), suggestions):
+            with col:
+                if st.button(text, use_container_width=True):
+                    st.session_state.pending_chat_prompt = text
+                    st.rerun()
+
+    # Process any clicked suggestion smoothly
+    if st.session_state.pending_chat_prompt:
+        queued = st.session_state.pending_chat_prompt
+        st.session_state.pending_chat_prompt = None
+        with st.spinner("Generating response..."):
+            _process_chat_turn(queued, llm)
+
+    # Render conversation messages
+    for message in memory.messages:
+        role = str(message["role"])
+        with st.chat_message(role):
+            if message.get("is_mock"):
+                st.markdown('<span class="demo-chip">DEMO OUTPUT</span>', unsafe_allow_html=True)
+            st.markdown(str(message["content"]))
+
+    # Chat input bar
+    user_prompt = st.chat_input("Ask a study question, share a goal, or request an example...")
+    if user_prompt:
+        if not user_prompt.strip():
+            st.warning("Please enter a valid question.")
+            return
+        with st.spinner("Thinking..."):
+            _process_chat_turn(user_prompt.strip(), llm)
+        st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# 3. PDF Document Q&A (RAG)
+# ---------------------------------------------------------------------------
+def page_pdf_rag(llm: GeminiService, cfg) -> None:
+    render_page_header(
+        "PDF Document Q&A",
+        "Upload study documents, extract and index chunks, and retrieve grounded answers with page citations.",
+    )
+
+    if not PYPDF_AVAILABLE:
+        st.warning(
+            "`pypdf` is not installed yet. Run `pip install -r requirements.txt` for real PDF extraction."
+        )
+
+    up_col, action_col = st.columns([2.6, 1.4])
+    with up_col:
+        uploaded_file = st.file_uploader(
+            "Drag and drop a PDF study document here",
+            type=["pdf"],
+            help="Text-based PDFs provide the best extraction results.",
+        )
+    with action_col:
+        st.markdown("<div style='height:1.45rem;'></div>", unsafe_allow_html=True)
+        process_clicked = st.button(
+            "⚙️  Process & Index PDF",
+            type="primary",
+            use_container_width=True,
+            disabled=(uploaded_file is None),
+        )
+        demo_load_clicked = st.button(
+            "📚  Load Sample Notes (Demo)",
+            use_container_width=True,
+        )
+        clear_clicked = st.button(
+            "🗑  Clear Knowledge Base",
+            use_container_width=True,
+        )
+
+    if clear_clicked:
+        st.session_state.rag_store.clear()
+        st.session_state.indexed_files.clear()
+        st.session_state.file_chunk_counts.clear()
+        st.success("Knowledge base cleared.")
+        st.rerun()
+
+    if demo_load_clicked:
+        sample_name = "sample_genai_study_notes.pdf (DEMO)"
+        with st.spinner("Indexing sample study notes..."):
+            sample_chunks = chunk_pages(
+                pages=SAMPLE_STUDY_PAGES,
+                source_name=sample_name,
+                chunk_size=cfg.chunk_size,
+                chunk_overlap=cfg.chunk_overlap,
+            )
+            backend = st.session_state.rag_store.index_chunks(sample_chunks, llm)
+            if sample_name not in st.session_state.indexed_files:
+                st.session_state.indexed_files.append(sample_name)
+            st.session_state.file_chunk_counts[sample_name] = len(sample_chunks)
+        st.success(
+            f"Loaded **{sample_name}** ({len(SAMPLE_STUDY_PAGES)} pages, {len(sample_chunks)} chunks) via `{backend}`."
+        )
+
+    if process_clicked and uploaded_file is not None:
+        if not PYPDF_AVAILABLE:
+            st.error("Cannot extract PDF text because `pypdf` is not installed.")
+        else:
+            with st.spinner("Extracting text, splitting into chunks, and indexing..."):
+                try:
+                    pages = extract_pdf_pages(uploaded_file.getvalue())
+                    if not pages:
+                        st.warning(
+                            "No extractable text found in this PDF. Please upload a text-based PDF."
+                        )
+                    else:
+                        chunks = chunk_pages(
+                            pages=pages,
+                            source_name=uploaded_file.name,
+                            chunk_size=cfg.chunk_size,
+                            chunk_overlap=cfg.chunk_overlap,
+                        )
+                        backend = st.session_state.rag_store.index_chunks(chunks, llm)
+                        if uploaded_file.name not in st.session_state.indexed_files:
+                            st.session_state.indexed_files.append(uploaded_file.name)
+                        st.session_state.file_chunk_counts[uploaded_file.name] = len(chunks)
+                        st.success(
+                            f"Indexed **{uploaded_file.name}** — {len(pages)} pages, {len(chunks)} chunks via `{backend}`."
+                        )
+                except Exception as exc:
+                    st.error(f"PDF processing error: {exc}")
+
+    # Indexed Document Info Cards or Friendly Empty State
+    st.markdown("<div style='height:0.5rem;'></div>", unsafe_allow_html=True)
+    if not st.session_state.indexed_files:
+        st.markdown(
+            """
+            <div class="empty-state">
+                <div style="font-size:1.8rem;">📄</div>
+                <h4>No documents indexed yet</h4>
+                <p>Upload a text-based PDF above or click <b>Load Sample Notes (Demo)</b> to test chunking, retrieval, and page citations right away.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    else:
+        st.caption(
+            f"Vector backend: `{st.session_state.rag_store.backend_mode}` &nbsp;|&nbsp; "
+            f"ChromaDB installed: **{'Yes' if CHROMADB_AVAILABLE else 'No (in-memory fallback)'}**"
+        )
+        for fname in st.session_state.indexed_files:
+            c_count = st.session_state.file_chunk_counts.get(fname, 0)
+            st.markdown(
+                f"""
+                <div class="doc-file-card">
+                    <div>
+                        <div class="doc-file-name">📄 {fname}</div>
+                        <div class="doc-file-meta">{c_count} indexed chunks &nbsp;•&nbsp; Ready for semantic Q&amp;A</div>
+                    </div>
+                    <span class="status-live">Indexed</span>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+    st.divider()
+    st.subheader("Ask Your Document")
+    q_col, k_col = st.columns([3.2, 1])
+    with q_col:
+        question = st.text_input(
+            "Document question",
+            placeholder="e.g., What are the five steps of the RAG pipeline?",
+            label_visibility="collapsed",
+        )
+    with k_col:
+        top_k = st.selectbox("Top chunks", [1, 2, 3, 4, 5], index=2, label_visibility="collapsed")
+
+    if st.button("🔎  Search & Answer", type="primary"):
+        if not st.session_state.rag_store.chunks:
+            st.warning("Upload a PDF or load sample notes first.")
+        elif not question.strip():
+            st.warning("Please enter a question.")
+        else:
+            with st.spinner("Retrieving relevant passages and generating answer..."):
+                retrieved = st.session_state.rag_store.retrieve(
+                    query=question,
+                    llm=llm,
+                    top_k=int(top_k),
+                )
+                result = answer_from_document(question, retrieved, llm)
+
+            st.subheader("Answer")
+            render_generation_output(result, wrap_panel=True)
+
+            with st.expander(f"Retrieved Source Context ({len(retrieved)} chunks)", expanded=bool(retrieved)):
+                if not retrieved:
+                    st.write("No chunks met the similarity threshold for this question.")
+                for chunk in retrieved:
+                    pct = int(min(100, max(0, chunk.score * 100)))
+                    st.markdown(
+                        f"""
+                        <div class="source-box">
+                            <strong>{chunk.source} — Page {chunk.page}</strong>
+                            &nbsp;|&nbsp; Relevance: <code>{chunk.score:.2f} ({pct}%)</code>
+                            <p style="margin:0.4rem 0 0 0; font-size:0.9rem; color:#233857;">{chunk.text}</p>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Prompt Engineering Studio
+# ---------------------------------------------------------------------------
+def page_prompt_engineering(llm: GeminiService) -> None:
+    render_page_header(
+        "Prompt Engineering Studio",
+        "Design structured, role-based, and few-shot prompts with live preview before execution.",
+    )
+
+    c1, c2 = st.columns(2)
+    with c1:
+        role_name = st.selectbox("AI Role / Persona", list(ROLES.keys()))
+    with c2:
+        task_name = st.selectbox("Prompt Technique / Format", list(TASK_TEMPLATES.keys()))
+
+    user_input = st.text_area(
+        "Topic, Question, or Study Material",
+        height=135,
+        placeholder="e.g., Explain vector databases and cosine similarity with a practical example.",
+    )
+    extra_constraints = st.text_input(
+        "Optional Output Constraints",
+        placeholder="e.g., Keep under 150 words, use bullet points, avoid jargon.",
+    )
+
+    if user_input.strip():
+        built = build_prompt(role_name, task_name, user_input, extra_constraints)
+        with st.expander("Preview Constructed Prompt", expanded=True):
+            st.markdown("**System Instruction**")
+            st.code(built["system_instruction"], language="text")
+            st.markdown("**User Prompt**")
+            st.code(built["user_prompt"], language="text")
+    else:
+        st.markdown(
+            """
+            <div class="empty-state">
+                <div style="font-size:1.6rem;">✨</div>
+                <h4>Enter a topic to preview your engineered prompt</h4>
+                <p>Switch between roles and templates above to see how structured instructions guide the model.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    if st.button("▶  Run Engineered Prompt", type="primary"):
+        if not user_input.strip():
+            st.warning("Please enter a topic, question, or study material first.")
+            return
+        built = build_prompt(role_name, task_name, user_input, extra_constraints)
+        with st.spinner("Generating structured response..."):
+            result = llm.generate(
+                prompt=built["user_prompt"],
+                system_instruction=built["system_instruction"],
+            )
+        st.subheader("Generated Output")
+        render_generation_output(result, wrap_panel=True)
+
+
+# ---------------------------------------------------------------------------
+# 5. AI Study Tools
+# ---------------------------------------------------------------------------
+def page_study_tools(llm: GeminiService) -> None:
+    render_page_header(
+        "AI Study Tools",
+        "Purpose-built assistants for summarization, revision notes, quizzes, and concept mastery.",
+    )
+
+    # Professional mini feature card row
+    t1, t2, t3, t4 = st.columns(4)
+    with t1:
+        st.markdown(
+            """
+            <div class="tool-mini-card">
+                <h4>📝 Text Summarizer</h4>
+                <p>Condense long chapters into bullet points or cheat sheets.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with t2:
+        st.markdown(
+            """
+            <div class="tool-mini-card">
+                <h4>📒 Study Notes</h4>
+                <p>Generate structured revision sheets with checklists.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with t3:
+        st.markdown(
+            """
+            <div class="tool-mini-card">
+                <h4>✅ Quiz Generator</h4>
+                <p>Create MCQs with answer keys to test active recall.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with t4:
+        st.markdown(
+            """
+            <div class="tool-mini-card">
+                <h4>💡 Topic Explainer</h4>
+                <p>Learn tough ideas through tailored analogies &amp; examples.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    tab_sum, tab_notes, tab_quiz, tab_explain, tab_local = st.tabs(
+        [
+            "📝 Summarizer",
+            "📒 Study Notes",
+            "✅ Quiz Generator",
+            "💡 Topic Explainer",
+            "🧮 Quick Utilities",
+        ]
+    )
+
+    with tab_sum:
+        text_to_sum = st.text_area(
+            "Paste study text to summarize",
+            height=155,
+            placeholder="Paste lecture notes, textbook paragraphs, or article excerpts...",
+            key="sum_text",
+        )
+        sum_style = st.selectbox(
+            "Summary format",
+            ["Bullet Points", "Short Paragraph", "Exam Cheat Sheet"],
+            key="sum_style",
+        )
+        if st.button("Generate Summary", type="primary", key="btn_sum"):
+            if not text_to_sum.strip():
+                st.warning("Please paste some text to summarize.")
+            else:
+                with st.spinner("Summarizing..."):
+                    res = summarize_text(text_to_sum, sum_style, llm)
+                render_generation_output(res, wrap_panel=True)
+
+    with tab_notes:
+        notes_topic = st.text_input(
+            "Topic for study notes",
+            placeholder="e.g., Retrieval-Augmented Generation",
+            key="notes_topic",
+        )
+        notes_depth = st.selectbox(
+            "Detail level",
+            ["Concise Revision", "Comprehensive", "Beginner Overview"],
+            key="notes_depth",
+        )
+        if st.button("Generate Study Notes", type="primary", key="btn_notes"):
+            if not notes_topic.strip():
+                st.warning("Please enter a topic.")
+            else:
+                with st.spinner("Creating structured study notes..."):
+                    res = generate_study_notes(notes_topic, notes_depth, llm)
+                render_generation_output(res, wrap_panel=True)
+
+    with tab_quiz:
+        quiz_topic = st.text_input(
+            "Quiz topic",
+            placeholder="e.g., Prompt Engineering",
+            key="quiz_topic",
+        )
+        q1, q2 = st.columns(2)
+        with q1:
+            num_q = st.slider("Number of questions", min_value=3, max_value=10, value=5, key="num_q")
+        with q2:
+            difficulty = st.selectbox("Difficulty", ["Beginner", "Intermediate", "Advanced"], key="quiz_diff")
+        if st.button("Generate Quiz", type="primary", key="btn_quiz"):
+            if not quiz_topic.strip():
+                st.warning("Please enter a quiz topic.")
+            else:
+                with st.spinner("Generating quiz..."):
+                    res = generate_quiz(quiz_topic, num_q, difficulty, llm)
+                render_generation_output(res, wrap_panel=True)
+
+    with tab_explain:
+        exp_topic = st.text_input(
+            "Topic to explain",
+            placeholder="e.g., Transformer Attention Mechanism",
+            key="exp_topic",
+        )
+        exp_level = st.selectbox(
+            "Learner level",
+            ["Complete Beginner", "Undergraduate Student", "Intermediate Developer"],
+            key="exp_level",
+        )
+        if st.button("Explain Topic", type="primary", key="btn_exp"):
+            if not exp_topic.strip():
+                st.warning("Please enter a topic.")
+            else:
+                with st.spinner("Preparing explanation..."):
+                    res = explain_topic(exp_topic, exp_level, llm)
+                render_generation_output(res, wrap_panel=True)
+
+    with tab_local:
+        u1, u2 = st.columns(2)
+        with u1:
+            st.markdown("#### Safe Local Calculator")
+            expr = st.text_input("Arithmetic expression", value="(18 + 6) * 2")
+            if st.button("Calculate", key="btn_calc"):
+                try:
+                    st.success(f"Result: `{safe_calculate(expr)}`")
+                except Exception as exc:
+                    st.error(f"Invalid expression: {exc}")
+        with u2:
+            st.markdown("#### Quick GenAI Glossary")
+            selected_term = st.selectbox("Select a term", list(LOCAL_GLOSSARY.keys()))
+            st.info(f"**{selected_term}:** {LOCAL_GLOSSARY[selected_term]}")
+
+
+# ---------------------------------------------------------------------------
+# 6. Agent Memory Dashboard
+# ---------------------------------------------------------------------------
+def page_agent_memory() -> None:
+    render_page_header(
+        "Agent Memory Dashboard",
+        "Inspect and control short-term conversation context and your long-term session profile. Only real stored data is displayed.",
+    )
+
+    memory: SessionMemory = st.session_state.memory
+    weak_list = memory.profile.get("weak_topics", [])
+    weak_csv = ", ".join(weak_list) if isinstance(weak_list, list) else ""
+
+    # Summary KPIs (Real stored data only)
+    mk1, mk2, mk3 = st.columns(3)
+    with mk1:
+        st.markdown(
+            f"""
+            <div class="kpi-card">
+                <div class="kpi-label">Short-Term Buffer</div>
+                <div class="kpi-value">{len(memory.get_recent_messages())} / {memory.max_context_messages}</div>
+                <div class="kpi-sub">Recent messages kept in window</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with mk2:
+        profile_filled = sum(
+            1
+            for k in ("student_name", "goal_topic")
+            if str(memory.profile.get(k, "")).strip()
+        )
+        st.markdown(
+            f"""
+            <div class="kpi-card">
+                <div class="kpi-label">Profile Fields Set</div>
+                <div class="kpi-value">{profile_filled} / 2</div>
+                <div class="kpi-sub">Name &amp; active study goal</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with mk3:
+        st.markdown(
+            f"""
+            <div class="kpi-card">
+                <div class="kpi-label">Weak Topics Tracked</div>
+                <div class="kpi-value">{len(weak_list) if isinstance(weak_list, list) else 0}</div>
+                <div class="kpi-sub">Reinforced in tutor context</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    st.write("")
+    left_col, right_col = st.columns([1.15, 1])
+
+    with left_col:
+        with st.form("memory_profile_form"):
+            st.subheader("Long-Term Student Profile")
+            name_val = st.text_input(
+                "Student Name",
+                value=str(memory.profile.get("student_name", "")),
+                placeholder="Not set yet",
+            )
+            goal_val = st.text_input(
+                "Study / Exam Goal",
+                value=str(memory.profile.get("goal_topic", "")),
+                placeholder="Not set yet",
+            )
+            style_val = st.text_input(
+                "Learning Preferences",
+                value=str(memory.profile.get("learning_style", "Simple explanations with examples")),
+            )
+            weak_val = st.text_input(
+                "Weak Topics (comma-separated)",
+                value=weak_csv,
+                placeholder="None tracked yet",
+            )
+            if st.form_submit_button("💾  Save Memory Profile", type="primary", use_container_width=True):
+                memory.update_profile(name_val, goal_val, style_val, weak_val)
+                st.success("Session profile saved.")
+
+    with right_col:
+        st.subheader("Short-Term Conversation Memory")
+        recent = memory.get_recent_messages()
+        if not recent:
+            st.markdown(
+                """
+                <div class="empty-state">
+                    <div style="font-size:1.5rem;">🧠</div>
+                    <h4>No conversation turns stored yet</h4>
+                    <p>Start a chat in AI Chatbot and recent messages will appear here automatically.</p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        else:
+            for msg in recent:
+                role = "Student" if msg["role"] == "user" else "Assistant"
+                snippet = str(msg["content"]).replace("\n", " ")[:180]
+                st.markdown(
+                    f"""
+                    <div class="source-box">
+                        <strong>{role}</strong>
+                        <p style="margin:0.2rem 0 0 0; font-size:0.86rem; color:#334866;">{snippet}</p>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+    with st.expander("View Raw Context Sent to Gemini"):
+        st.code(memory.build_context_instruction(), language="text")
+
+    st.divider()
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("Clear Chat History Only", use_container_width=True):
+            memory.clear_chat()
+            st.session_state.last_interaction_id = None
+            st.success("Chat history cleared (profile preserved).")
+            st.rerun()
+    with c2:
+        if st.button("Reset ALL Memory (Chat + Profile)", type="primary", use_container_width=True):
+            memory.clear_all_memory()
+            st.session_state.last_interaction_id = None
+            st.success("All session memory cleared.")
+            st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# Sidebar & Application Router
+# ---------------------------------------------------------------------------
+def main() -> None:
+    init_session_state()
+
+    with st.sidebar:
+        st.markdown(
+            f"""
+            <div class="sidebar-brand">
+                <div class="sidebar-logo">{BRAND_LOGO_SVG}</div>
+                <div>
+                    <div class="sidebar-brand-title">GenAI Study Assistant</div>
+                    <div class="sidebar-brand-sub">AI Workspace • Module 06</div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        st.divider()
+
+        st.markdown('<div class="sidebar-section-label">Workspace</div>', unsafe_allow_html=True)
+        selected_nav = st.radio(
+            "Navigation",
+            NAV_ITEMS,
+            index=NAV_ITEMS.index(st.session_state.active_nav)
+            if st.session_state.active_nav in NAV_ITEMS
+            else 0,
+            label_visibility="collapsed",
+        )
+        st.session_state.active_nav = selected_nav
+
+        st.divider()
+        st.markdown('<div class="sidebar-section-label">Model & API</div>', unsafe_allow_html=True)
+
+        model_choice = st.selectbox(
+            "Gemini Model",
+            SUPPORTED_MODELS,
+            index=(
+                SUPPORTED_MODELS.index(st.session_state.selected_model)
+                if st.session_state.selected_model in SUPPORTED_MODELS
+                else 0
+            ),
+        )
+        st.session_state.selected_model = model_choice
+
+        key_input = st.text_input(
+            "Session API Key (optional)",
+            type="password",
+            value=st.session_state.runtime_api_key,
+            placeholder="Paste key or use .env",
+            help="Stored only in session memory. Never hardcoded or committed.",
+        )
+        st.session_state.runtime_api_key = key_input
+
+        cfg = get_config(
+            runtime_api_key=st.session_state.runtime_api_key,
+            runtime_model=st.session_state.selected_model,
+        )
+
+        # Automatically switch Demo Mode OFF when a valid key becomes available,
+        # while still letting the user manually turn Demo Mode back ON if desired.
+        if cfg.has_api_key and not st.session_state.last_has_api_key:
+            st.session_state.demo_mode = False
+        elif not cfg.has_api_key:
+            st.session_state.demo_mode = True
+        st.session_state.last_has_api_key = cfg.has_api_key
+
+        demo_toggle = st.toggle(
+            "Demo Mode (Mock Output)",
+            value=st.session_state.demo_mode,
+            disabled=(not cfg.has_api_key),
+            help="Test every feature with clearly labelled DEMO OUTPUT without an API key.",
+        )
+        st.session_state.demo_mode = demo_toggle if cfg.has_api_key else True
+
+        llm = GeminiService(
+            api_key=cfg.gemini_api_key,
+            model=cfg.gemini_model,
+            embedding_model=cfg.embedding_model,
+            force_demo=st.session_state.demo_mode,
+        )
+
+        if llm.is_live_ready:
+            status_text = f"🟢 <b>Live Gemini</b><br/><span style='color:#B6CCF0;'>Model: {llm.model}</span>"
+        elif not cfg.has_api_key:
+            status_text = "🟡 <b>DEMO MODE</b><br/><span style='color:#B6CCF0;'>No API key configured</span>"
+        else:
+            status_text = "🟡 <b>DEMO MODE</b><br/><span style='color:#B6CCF0;'>Enabled manually</span>"
+
+        st.markdown(
+            f'<div class="sidebar-status-card">{status_text}</div>',
+            unsafe_allow_html=True,
+        )
+
+        st.divider()
+        st.caption("Built with Python, Streamlit & Google Gemini")
+
+    # Route to selected workspace page
+    if selected_nav == NAV_ITEMS[0]:
+        page_overview(llm)
+    elif selected_nav == NAV_ITEMS[1]:
+        page_chatbot(llm)
+    elif selected_nav == NAV_ITEMS[2]:
+        page_pdf_rag(llm, cfg)
+    elif selected_nav == NAV_ITEMS[3]:
+        page_prompt_engineering(llm)
+    elif selected_nav == NAV_ITEMS[4]:
+        page_study_tools(llm)
+    elif selected_nav == NAV_ITEMS[5]:
+        page_agent_memory()
+
+
+if __name__ == "__main__":
+    main()

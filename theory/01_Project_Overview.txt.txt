@@ -1,0 +1,29 @@
+# GENAI CAPSTONE PROJECT – PROJECT OVERVIEW
+
+## Project Name
+GenAI Study Assistant
+
+## Introduction
+GenAI Study Assistant is an AI-powered application designed to help students understand and organise their study materials.
+
+## Main Features
+1. AI-powered chatbot.
+2. PDF document upload.
+3. Document question answering.
+4. Text summarization.
+5. AI tools integration.
+6. Conversation memory.
+
+## Technologies
+- Python
+- Streamlit
+- Large Language Models (LLMs)
+- Retrieval-Augmented Generation (RAG)
+- Vector Database
+- GitHub
+
+## Project Objective
+The objective is to develop a practical Generative AI application by combining LLM integration, prompt engineering, RAG, tools and AI agents.
+
+## Expected Outcome
+A working web application that helps students interact with study materials using Generative AI.

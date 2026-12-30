@@ -1,0 +1,39 @@
+# AI AGENTS AND TOOLS
+
+## Introduction
+An AI Agent is a system that can understand a goal, make decisions, use tools and perform actions.
+
+## Components
+1. AI Model
+2. Tools
+3. Memory
+4. Planning
+5. Actions
+
+## Tool Calling
+Tool calling allows an AI model to request an external function or service to perform a specific task.
+
+## Examples of Tools
+- Calculator
+- Search
+- Database
+- File reader
+
+## Agent Memory
+Agent memory stores useful information about previous interactions or ongoing tasks.
+
+## Applications
+1. Study assistants
+2. Research assistants
+3. Customer support
+4. Task automation
+
+## Safety Practices
+- Protect API keys.
+- Validate user input.
+- Use trusted tools.
+- Protect private information.
+- Review important actions.
+
+## Conclusion
+AI Agents combine language models, tools and memory to perform useful multi-step tasks.

@@ -1,0 +1,37 @@
+# LLM AND PROMPT ENGINEERING
+
+## Large Language Models
+Large Language Models are AI models trained on large amounts of text data to understand and generate human-like language.
+
+## Applications of LLMs
+1. Question answering
+2. Text generation
+3. Summarization
+4. Translation
+5. Code assistance
+
+## Prompt Engineering
+Prompt Engineering is the process of designing clear instructions to guide an AI model towards a desired response.
+
+## Important Prompt Techniques
+1. Zero-shot prompting
+2. Few-shot prompting
+3. Role-based prompting
+4. Chain-of-thought style task decomposition
+5. Structured output prompting
+
+## Example
+Role: You are a helpful study assistant.
+
+Task: Explain machine learning in simple language.
+
+Format: Provide a short explanation with examples.
+
+## Benefits
+- Improves response relevance.
+- Provides clear instructions.
+- Helps control output format.
+- Supports task-specific applications.
+
+## Conclusion
+LLMs and prompt engineering are important parts of building effective Generative AI applications.

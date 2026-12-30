@@ -1,0 +1,33 @@
+# RAG AND VECTOR DATABASE
+
+## Introduction
+Retrieval-Augmented Generation (RAG) is a technique that combines information retrieval with language model generation.
+
+## How RAG Works
+1. User uploads a document.
+2. Text is extracted from the document.
+3. Text is divided into smaller chunks.
+4. Embeddings are generated.
+5. Embeddings are stored in a vector database.
+6. Relevant information is retrieved for a user question.
+7. The LLM generates an answer using the retrieved information.
+
+## Important Components
+- Document processing
+- Text chunking
+- Embeddings
+- Vector database
+- Similarity search
+- Language model
+
+## Vector Database
+A vector database stores numerical representations of information called embeddings and supports similarity-based retrieval.
+
+## Benefits of RAG
+1. Uses external information.
+2. Supports document question answering.
+3. Provides context-based responses.
+4. Helps reduce unsupported answers when retrieval works correctly.
+
+## Conclusion
+RAG helps language models answer questions using relevant information from external documents.
